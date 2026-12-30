@@ -1,2 +1,2 @@
 requests
-pyTelegramBotAPI>=4.29.0
+pyTelegramBotAPI
