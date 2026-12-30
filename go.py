@@ -1,5 +1,6 @@
 import html
 import json
+import logging
 import os
 import random
 import re
@@ -11,6 +12,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
+import telebot
+
+# Senyapkan log internal TeleBot (biar Railway log bersih)
+logging.getLogger("TeleBot").setLevel(logging.WARNING)
 
 # =====================================================================
 # ENV & KONFIGURASI
@@ -37,9 +42,6 @@ IDLE_REFRESH = int(os.environ.get("IDLE_REFRESH", "20") or 20)
 BREAK_SECONDS = int(os.environ.get("BREAK_SECONDS", "180") or 180)
 
 PORT = int(os.environ.get("PORT", "8080") or 8080)
-RAILWAY_DOMAIN = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
-WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
-
 DATA_DIR = os.environ.get("DATA_DIR", "/data" if os.path.isdir("/data") else ".")
 HISTORY_FILE = os.path.join(DATA_DIR, "history.log")
 DEBUG_LOG_FILE = os.path.join(DATA_DIR, "debug_ig.log")
@@ -55,6 +57,25 @@ ALLOWED_ACTIONS = [
 _PAUSE_EVENT = threading.Event()
 _PAUSE_REASON = ""
 _RESET_SESSION_FLAG = threading.Event()
+
+
+def log_line(tag: str, msg: str) -> None:
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] [{tag}] {msg}", flush=True)
+
+
+def _trim_log_file(filepath: str, max_lines: int = 500) -> None:
+    if not os.path.isfile(filepath):
+        return
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        if len(lines) > max_lines:
+            with open(filepath, "w", encoding="utf-8") as f:
+                f.writelines(lines[-max_lines:])
+    except Exception:
+        pass
+
 
 # =====================================================================
 # INLINE USER-AGENT GENERATOR
@@ -119,44 +140,35 @@ class GenerateUseragent:
 bayu = GenerateUseragent()
 
 
-def log_line(tag: str, msg: str) -> None:
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{ts}] [{tag}] {msg}", flush=True)
+# =====================================================================
+# TELEGRAM BOT (pyTelegramBotAPI — polling, tombol berwarna)
+# =====================================================================
+bot: Optional[telebot.TeleBot] = None
 
-
-def _trim_log_file(filepath: str, max_lines: int = 500) -> None:
-    if not os.path.isfile(filepath):
-        return
+if TG_BOT_TOKEN:
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-        if len(lines) > max_lines:
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.writelines(lines[-max_lines:])
-    except Exception:
-        pass
+        bot = telebot.TeleBot(TG_BOT_TOKEN, threaded=True, num_threads=4)
+        try:
+            bot.remove_webhook()
+            log_line("TG", "Webhook removed (polling mode active)")
+        except Exception as e:
+            log_line("TG", f"remove_webhook error: {e}")
+    except Exception as e:
+        log_line("TG", f"TeleBot init error: {e}")
+        bot = None
 
 
-# =====================================================================
-# TELEGRAM NOTIFIER & WEBHOOK
-# =====================================================================
 def tg_send(text: str, chat_id: Optional[str] = None) -> bool:
-    token = TG_BOT_TOKEN or os.environ.get("TG_BOT_TOKEN", "").strip()
-    cid = str(chat_id or TG_CHAT_ID or os.environ.get("TG_CHAT_ID", "")).strip()
-    if not token or not cid:
-        log_line("TG", "TG_BOT_TOKEN/TG_CHAT_ID belum diset")
+    if not bot:
+        return False
+    cid = str(chat_id or TG_CHAT_ID or "").strip()
+    if not cid:
         return False
     try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": cid, "text": text, "disable_web_page_preview": True},
-            timeout=15,
-        )
-        if r.status_code != 200:
-            log_line("TG", f"sendMessage HTTP {r.status_code}: {r.text[:150]}")
-        return r.status_code == 200
+        bot.send_message(cid, text, disable_web_page_preview=True)
+        return True
     except Exception as e:
-        log_line("TG", f"sendMessage error: {e}")
+        log_line("TG", f"send_message error: {e}")
         return False
 
 
@@ -184,115 +196,6 @@ def tg_notify_target() -> None:
     tg_send(msg)
 
 
-class _WebhookHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path in ("/", "/health"):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            body = json.dumps({
-                "ok": True,
-                "version": VERSION,
-                "unlimited": UNLIMITED,
-                "max_session_tasks": MAX_SESSION_TASKS,
-                "paused": _PAUSE_EVENT.is_set(),
-                "reason": _PAUSE_REASON,
-            }).encode()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
-
-    def do_POST(self):
-        try:
-            length = int(self.headers.get("Content-Length", "0") or 0)
-            raw = self.rfile.read(length) if length else b"{}"
-            upd = json.loads(raw.decode("utf-8", errors="ignore") or "{}")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"ok":true}')
-            threading.Thread(target=_handle_telegram_update, args=(upd,), daemon=True).start()
-        except Exception as e:
-            log_line("WEBHOOK", f"POST error: {e}")
-            try:
-                self.send_response(200)
-                self.end_headers()
-            except Exception:
-                pass
-
-    def log_message(self, fmt, *args):
-        pass
-
-
-def _handle_telegram_update(upd: Dict[str, Any]) -> None:
-    msg = upd.get("message") or upd.get("edited_message") or {}
-    chat = msg.get("chat") or {}
-    chat_id = str(chat.get("id") or "")
-    text = str(msg.get("text") or "").strip()
-    if not chat_id or not text:
-        return
-    if TG_CHAT_ID and chat_id != str(TG_CHAT_ID):
-        log_line("TG", f"Ignored chat_id={chat_id} (not in TG_CHAT_ID)")
-        return
-
-    parts = text.split()
-    cmd = parts[0].lower() if parts else ""
-
-    if cmd in ("/start", "/help"):
-        mode_str = "UNLIMITED ♾" if UNLIMITED else f"{MAX_SESSION_TASKS}/sesi"
-        tg_send(
-            f"*PR.SOCIAL AUTO {VERSION}* ({mode_str})\n"
-            f"Perintah:\n"
-            f"/status — status worker\n"
-            f"/pause — jeda worker\n"
-            f"/resume — lanjutkan worker\n"
-            f"/setreward <angka> — ubah minimal reward\n"
-            f"/setdelay <min> <max> — ubah delay (detik)\n"
-            f"/reset — reset hitungan sesi",
-            chat_id=chat_id,
-        )
-    elif cmd == "/status":
-        state = "⏸ PAUSED" if _PAUSE_EVENT.is_set() else "▶️ RUNNING"
-        mode = "UNLIMITED ♾" if UNLIMITED else f"MAX {MAX_SESSION_TASKS}/sesi"
-        tg_send(
-            f"[{VERSION}] Status: {state}\n"
-            f"Mode: {mode}\n"
-            f"Min reward: {MIN_REWARD}\n"
-            f"Delay: {DELAY_MIN}-{DELAY_MAX}s\n"
-            f"Actions: {','.join(ALLOWED_ACTIONS)}",
-            chat_id=chat_id,
-        )
-    elif cmd == "/pause":
-        _set_paused(True, "manual via telegram")
-        tg_send("⏸ Worker di-pause.", chat_id=chat_id)
-    elif cmd == "/resume":
-        _set_paused(False)
-        tg_send("▶️ Worker dilanjutkan.", chat_id=chat_id)
-    elif cmd == "/setreward":
-        global MIN_REWARD
-        if len(parts) >= 2:
-            try:
-                MIN_REWARD = float(parts[1])
-                tg_send(f"✅ Min reward = {MIN_REWARD}", chat_id=chat_id)
-            except ValueError:
-                tg_send("❌ Format reward salah.", chat_id=chat_id)
-    elif cmd == "/setdelay":
-        global DELAY_MIN, DELAY_MAX
-        if len(parts) >= 3:
-            try:
-                DELAY_MIN = int(parts[1])
-                DELAY_MAX = int(parts[2])
-                tg_send(f"✅ Delay = {DELAY_MIN}-{DELAY_MAX}s", chat_id=chat_id)
-            except ValueError:
-                tg_send("❌ Format delay salah.", chat_id=chat_id)
-    elif cmd == "/reset":
-        _RESET_SESSION_FLAG.set()
-        tg_send("🔄 Reset sesi diminta.", chat_id=chat_id)
-    else:
-        tg_send("❓ Perintah tidak dikenal. Kirim /help.", chat_id=chat_id)
-
-
 def _set_paused(v: bool, reason: str = "") -> None:
     global _PAUSE_REASON
     if v:
@@ -305,27 +208,212 @@ def _set_paused(v: bool, reason: str = "") -> None:
         log_line("WORKER", "RESUMED")
 
 
-def start_webhook_server() -> None:
-    server = HTTPServer(("0.0.0.0", PORT), _WebhookHandler)
-    t = threading.Thread(target=server.serve_forever, daemon=True)
-    t.start()
-    log_line("WEBHOOK", f"HTTP server listening on 0.0.0.0:{PORT}")
+def _chat_allowed(chat_id) -> bool:
+    if not TG_CHAT_ID:
+        return True
+    return str(chat_id) == str(TG_CHAT_ID)
 
-    base_public = WEBHOOK_URL
-    if not base_public and RAILWAY_DOMAIN:
-        base_public = f"https://{RAILWAY_DOMAIN}/webhook"
-    if base_public and TG_BOT_TOKEN:
+
+def _status_text() -> str:
+    state = "⏸ PAUSED" if _PAUSE_EVENT.is_set() else "▶️ RUNNING"
+    mode = "UNLIMITED ♾" if UNLIMITED else f"MAX {MAX_SESSION_TASKS}/sesi"
+    return (
+        f"[{VERSION}] Status: {state}\n"
+        f"Mode: {mode}\n"
+        f"Min reward: {MIN_REWARD}\n"
+        f"Delay: {DELAY_MIN}-{DELAY_MAX}s\n"
+        f"Actions: {','.join(ALLOWED_ACTIONS)}"
+    )
+
+
+def _menu_markup() -> Dict[str, Any]:
+    """Inline keyboard dengan tombol berwarna (Bot API 9.4)."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "▶️ Resume", "callback_data": "resume", "style": "success"},
+                {"text": "⏸ Pause",  "callback_data": "pause",  "style": "danger"},
+            ],
+            [
+                {"text": "📊 Status", "callback_data": "status", "style": "primary"},
+                {"text": "🔄 Reset",  "callback_data": "reset"},
+            ],
+            [
+                {"text": "❓ Help", "callback_data": "help", "style": "primary"},
+            ],
+        ]
+    }
+
+
+def _send_menu(chat_id: str) -> None:
+    if not bot:
+        return
+    try:
+        bot.send_message(
+            int(chat_id),
+            "🎛 *Kontrol Worker*",
+            parse_mode="Markdown",
+            reply_markup=_menu_markup(),
+        )
+    except Exception as e:
+        log_line("TG", f"send_menu error: {e}")
+
+
+# ---------- HANDLERS ----------
+if bot:
+    @bot.message_handler(commands=["start", "help"])
+    def _cmd_start(message):
+        if not _chat_allowed(message.chat.id):
+            return
+        _send_menu(str(message.chat.id))
+        bot.send_message(
+            message.chat.id,
+            f"PR.SOCIAL AUTO {VERSION}\n"
+            f"Perintah: /menu /status /pause /resume /setreward /setdelay /reset",
+        )
+
+    @bot.message_handler(commands=["menu"])
+    def _cmd_menu(message):
+        if not _chat_allowed(message.chat.id):
+            return
+        _send_menu(str(message.chat.id))
+
+    @bot.message_handler(commands=["status"])
+    def _cmd_status(message):
+        if not _chat_allowed(message.chat.id):
+            return
+        bot.send_message(message.chat.id, _status_text())
+
+    @bot.message_handler(commands=["pause"])
+    def _cmd_pause(message):
+        if not _chat_allowed(message.chat.id):
+            return
+        _set_paused(True, "manual via telegram")
+        bot.send_message(message.chat.id, "⏸ Worker di-pause.")
+
+    @bot.message_handler(commands=["resume"])
+    def _cmd_resume(message):
+        if not _chat_allowed(message.chat.id):
+            return
+        _set_paused(False)
+        bot.send_message(message.chat.id, "▶️ Worker dilanjutkan.")
+
+    @bot.message_handler(commands=["setreward"])
+    def _cmd_setreward(message):
+        if not _chat_allowed(message.chat.id):
+            return
+        global MIN_REWARD
+        parts = message.text.split()
+        if len(parts) >= 2:
+            try:
+                MIN_REWARD = float(parts[1])
+                bot.send_message(message.chat.id, f"✅ Min reward = {MIN_REWARD}")
+            except ValueError:
+                bot.send_message(message.chat.id, "❌ Format reward salah.")
+
+    @bot.message_handler(commands=["setdelay"])
+    def _cmd_setdelay(message):
+        if not _chat_allowed(message.chat.id):
+            return
+        global DELAY_MIN, DELAY_MAX
+        parts = message.text.split()
+        if len(parts) >= 3:
+            try:
+                DELAY_MIN = int(parts[1])
+                DELAY_MAX = int(parts[2])
+                bot.send_message(message.chat.id, f"✅ Delay = {DELAY_MIN}-{DELAY_MAX}s")
+            except ValueError:
+                bot.send_message(message.chat.id, "❌ Format delay salah.")
+
+    @bot.message_handler(commands=["reset"])
+    def _cmd_reset(message):
+        if not _chat_allowed(message.chat.id):
+            return
+        _RESET_SESSION_FLAG.set()
+        bot.send_message(message.chat.id, "🔄 Reset sesi diminta.")
+
+    @bot.message_handler(func=lambda m: True)
+    def _cmd_unknown(message):
+        if not _chat_allowed(message.chat.id):
+            return
+        bot.send_message(message.chat.id, "❓ Perintah tidak dikenal. Kirim /help atau /menu.")
+
+    @bot.callback_query_handler(func=lambda call: True)
+    def _handle_callback(call):
+        cid = call.message.chat.id
+        if not _chat_allowed(cid):
+            try:
+                bot.answer_callback_query(call.id, "Unauthorized")
+            except Exception:
+                pass
+            return
         try:
-            r = requests.post(
-                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/setWebhook",
-                json={"url": base_public, "drop_pending_updates": True},
-                timeout=15,
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+        data = call.data or ""
+        if data == "resume":
+            _set_paused(False)
+            bot.send_message(cid, "▶️ Worker dilanjutkan.")
+        elif data == "pause":
+            _set_paused(True, "button")
+            bot.send_message(cid, "⏸ Worker di-pause.")
+        elif data == "status":
+            bot.send_message(cid, _status_text())
+        elif data == "reset":
+            _RESET_SESSION_FLAG.set()
+            bot.send_message(cid, "🔄 Reset sesi diminta.")
+        elif data == "help":
+            bot.send_message(cid, "Gunakan /menu untuk tombol kontrol.")
+
+
+# ---------- HEALTH SERVER (Railway butuh port listen) ----------
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ("/", "/health"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            body = json.dumps({
+                "ok": True,
+                "version": VERSION,
+                "unlimited": UNLIMITED,
+                "max_session_tasks": MAX_SESSION_TASKS,
+                "paused": _PAUSE_EVENT.is_set(),
+                "bot": "telebot" if bot else "disabled",
+            }).encode()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def start_health_server() -> None:
+    server = HTTPServer(("0.0.0.0", PORT), _HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True, name="http-health").start()
+    log_line("HEALTH", f"HTTP health on 0.0.0.0:{PORT}")
+
+
+def start_polling_bot() -> None:
+    if not bot:
+        log_line("POLL", "Bot nonaktif (TG_BOT_TOKEN kosong)")
+        return
+
+    def _run():
+        try:
+            log_line("POLL", "Telebot polling started")
+            bot.infinity_polling(
+                timeout=25,
+                long_polling_timeout=25,
+                skip_pending=True,
             )
-            log_line("WEBHOOK", f"setWebhook {base_public} -> HTTP {r.status_code} {r.text[:150]}")
         except Exception as e:
-            log_line("WEBHOOK", f"setWebhook error: {e}")
-    else:
-        log_line("WEBHOOK", "Webhook URL tidak tersedia (isi RAILWAY_PUBLIC_DOMAIN / WEBHOOK_URL)")
+            log_line("POLL", f"polling error: {e}")
+
+    threading.Thread(target=_run, daemon=True, name="tg-poll").start()
 
 
 # =====================================================================
@@ -1363,7 +1451,7 @@ def run_worker_loop() -> None:
                     f"Update ENV PR_COOKIE di Railway lalu redeploy."
                 )
                 tg_send(msg)
-                log_line("AUTH", "PR_COOKIE expired — exit(1) agar Railway redeploy/restart")
+                log_line("AUTH", "PR_COOKIE expired — exit(1) agar Railway redeploy")
                 time.sleep(30)
                 sys.exit(1)
 
@@ -1530,7 +1618,6 @@ def run_worker_loop() -> None:
                     idx += 1
                     continue
 
-                # Jeda antar aksi
                 wait_sec = random.randint(DELAY_MIN, DELAY_MAX)
                 log_line("WAIT", f"Jeda {wait_sec}s sebelum verifikasi #{tid}")
                 time.sleep(wait_sec)
@@ -1564,7 +1651,7 @@ def run_worker_loop() -> None:
                 tg_notify_success(eff_act, t_user, rew, session_done, total_session_done, balance_est)
                 log_line("OK", f"#{tid} {eff_act} {t_user} +{rew:.4f} prog={session_done}/{MAX_SESSION_TASKS if not UNLIMITED else '∞'} bal={balance_est:.4f}")
 
-                # === UNLIMITED MODE: skip break & target notification ===
+                # Mode terbatas: break + notif target
                 if not UNLIMITED and session_done >= MAX_SESSION_TASKS:
                     tg_notify_target()
                     log_line("SESSION", f"Target {MAX_SESSION_TASKS}/{MAX_SESSION_TASKS} tercapai, jeda {BREAK_SECONDS}s lalu reset")
@@ -1632,12 +1719,17 @@ def main() -> None:
     log_line("BOOT", f"PR.SOCIAL AUTO {VERSION} | PORT={PORT} | DATA_DIR={DATA_DIR}")
     log_line("BOOT", f"MODE={'UNLIMITED ♾' if UNLIMITED else str(MAX_SESSION_TASKS) + '/sesi'}")
 
-    start_webhook_server()
+    # 1) Healthcheck HTTP (Railway butuh port listen)
+    start_health_server()
+
+    # 2) Telegram bot via Telebot polling
+    start_polling_bot()
 
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        log_line("CONFIG", "TG_BOT_TOKEN / TG_CHAT_ID kosong — notifikasi Telegram nonaktif")
+        log_line("CONFIG", "TG_BOT_TOKEN / TG_CHAT_ID kosong — notifikasi nonaktif")
     else:
-        log_line("CONFIG", f"Telegram aktif, chat_id={TG_CHAT_ID}")
+        log_line("CONFIG", f"Telegram aktif via telebot, chat_id={TG_CHAT_ID}")
+        tg_send(f"[PR.SOCIAL AUTO {VERSION}] 🚀 Bot online via Telebot polling")
 
     try:
         run_worker_loop()
