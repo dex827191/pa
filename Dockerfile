@@ -8,18 +8,14 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install deps dulu (cache layer)
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy script
 COPY go.py .
 
-# Railway injects PORT; default 8080 untuk lokal
 ENV PORT=8080
 EXPOSE 8080
 
-# Non-root user (best practice)
 RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
 USER appuser
 
